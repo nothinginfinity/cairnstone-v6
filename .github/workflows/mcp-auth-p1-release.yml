@@ -167,7 +167,7 @@ jobs:
           print("SELECT "+", ".join(f'(SELECT COUNT(*) FROM "{t}") AS "{t}"' for t in c)+";")
           PY
           echo "drill load ok"; grep -iE "rows (read|written)|executed|queries" "$RUNNER_TEMP/rel/drill.log" | tail -3 || true
-          npx wrangler d1 execute "$drill" --remote --json --file "$RUNNER_TEMP/rel/count.sql" > "$RUNNER_TEMP/rel/drill-counts.json" 2> "$RUNNER_TEMP/rel/count.err" || { echo "count query failed:"; head -c 3000 "$RUNNER_TEMP/rel/drill-counts.json"; tail -20 "$RUNNER_TEMP/rel/count.err"; exit 1; }
+          npx wrangler d1 execute "$drill" --remote --json --command "$(cat "$RUNNER_TEMP/rel/count.sql")" > "$RUNNER_TEMP/rel/drill-counts.json" 2> "$RUNNER_TEMP/rel/count.err" || { echo "count query failed:"; head -c 3000 "$RUNNER_TEMP/rel/drill-counts.json"; tail -20 "$RUNNER_TEMP/rel/count.err"; exit 1; }
           python3 - "$RUNNER_TEMP/rel/pre-counts.json" "$RUNNER_TEMP/rel/drill-counts.json" <<'PY'
           import json,sys
           want=json.load(open(sys.argv[1]));got=json.load(open(sys.argv[2]))[0]['results'][0]
@@ -201,7 +201,7 @@ jobs:
           pending="$(grep -oE '[0-9]{4}_[A-Za-z0-9_]+\.sql' "$RUNNER_TEMP/rel/pending.txt" | sort -u | tr '\n' ' ')"
           test "$pending" = "0028_mcp_auth_observations.sql " || { echo "::error::expected exactly 0028 pending, got: $pending"; exit 1; }
           npx wrangler d1 migrations apply "$DB_NAME" --remote --config wrangler.toml
-          npx wrangler d1 execute "$DB_NAME" --remote --json --file "$RUNNER_TEMP/rel/count.sql" > "$RUNNER_TEMP/rel/post-counts.json"
+          npx wrangler d1 execute "$DB_NAME" --remote --json --command "$(cat "$RUNNER_TEMP/rel/count.sql")" > "$RUNNER_TEMP/rel/post-counts.json"
           python3 - "$RUNNER_TEMP/rel/pre-counts.json" "$RUNNER_TEMP/rel/post-counts.json" <<'PY'
           import json,sys
           want=json.load(open(sys.argv[1]));got=json.load(open(sys.argv[2]))[0]['results'][0]
