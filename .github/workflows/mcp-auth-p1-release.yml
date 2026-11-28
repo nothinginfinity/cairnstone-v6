@@ -3,7 +3,7 @@ name: CairnStone /mcp auth P1 release (observe only)
 # additive) and MCP_AUTH_MODE=observe: callers of /mcp, /mcp-b and /mcp/core are recorded (credential KIND, identity
 # claims, client name); nothing is blocked; no bodies, tokens or credential values are stored. /mcp/core-auth unchanged.
 # GO: Jared in his main chat 2026-11-28 (AC1 msg:cairnstone-mcp-auth-p1-go-20261128-01); release confirmed in the
-# Slop Talk build session ("Check ac1 from grok and proceed").
+# Slop Talk build session ("Check ac1 from grok and proceed"). Backup + restore drill run inside this workflow.
 # Path: reviewed code only + full tests -> Time Travel bookmark + export -> restore drill into a throwaway D1 (exact
 # per-table parity, drill deleted) -> 0028 must be the ONLY pending migration -> apply -> nothing shrunk ->
 # rollback point -> deploy -> smoke (3 routes observed, core-auth not, no secrets) -> first report. Retire after.
