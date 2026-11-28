@@ -1,0 +1,45 @@
+name: Staging re-pin verify P1 (read-only, no secrets)
+# One-purpose check for the s1-3 re-pin to the P1 commit. Retired after it passes.
+on:
+  push:
+    branches: [claude/stones-plan-review-plos9r]
+    paths: ['.github/workflows/staging-repin-verify.yml']
+permissions:
+  contents: read
+env:
+  REPIN_COMMIT: 6563e81bcde7279f08b41a2de30954970b39c4ff
+  NEW_BASE: e06feb1bae11eceafb1359c1f93b1d1b58af2a2c
+  OLD_BASE: 74aad1d80bf7b17546a94d43a666b3e78578e2ee
+jobs:
+  verify:
+    if: contains(github.event.head_commit.message, 'VERIFY-STAGING-REPIN-P1')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The surface diff since the old pin is exactly the three P1 files
+        run: |
+          set -euo pipefail
+          S="src wrangler.private-staging.toml migrations deploy package.json"
+          got="$(git diff --name-only "$OLD_BASE" "$NEW_BASE" -- $S | tr '\n' ' ')"
+          test "$got" = "migrations/0028_mcp_auth_observations.sql src/index.js src/mcp-auth-observe.js "
+          git merge-base --is-ancestor "$OLD_BASE" "$NEW_BASE"
+          ! grep -q MCP_AUTH_MODE wrangler.private-staging.toml
+          echo "surface diff 74aad1d..e06feb1 == P1 files; staging sets no MCP_AUTH_MODE" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check out the re-pin commit
+        run: git checkout -q "$REPIN_COMMIT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - name: Pin-surface guard (CLI) at the re-pin commit
+        run: node scripts/staging/s1-3-pin-surface.mjs --base "$NEW_BASE" --head HEAD | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: npm run check and full test suite (guard CLI test runs with full history)
+        run: |
+          set -euo pipefail
+          npm run check
+          npm test 2>&1 | tee "$RUNNER_TEMP/t.log" | tail -12
+          grep -E "^ok .* - pin surface CLI on this repository" "$RUNNER_TEMP/t.log" | tee -a "$GITHUB_STEP_SUMMARY"
