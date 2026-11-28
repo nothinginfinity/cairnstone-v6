@@ -165,12 +165,13 @@ jobs:
           c=json.load(open(sys.argv[1]))
           print(" UNION ALL ".join(f"SELECT '{t}' AS t, COUNT(*) AS n FROM \"{t}\"" for t in c)+";")
           PY
-          npx wrangler d1 execute "$drill" --remote --json --file "$RUNNER_TEMP/rel/count.sql" > "$RUNNER_TEMP/rel/drill-counts.json"
+          echo "drill load ok"; grep -iE "rows (read|written)|executed|queries" "$RUNNER_TEMP/rel/drill.log" | tail -3 || true
+          npx wrangler d1 execute "$drill" --remote --json --file "$RUNNER_TEMP/rel/count.sql" > "$RUNNER_TEMP/rel/drill-counts.json" 2> "$RUNNER_TEMP/rel/count.err" || { echo "count query failed:"; head -c 3000 "$RUNNER_TEMP/rel/drill-counts.json"; tail -20 "$RUNNER_TEMP/rel/count.err"; exit 1; }
           python3 - "$RUNNER_TEMP/rel/pre-counts.json" "$RUNNER_TEMP/rel/drill-counts.json" <<'PY'
           import json,sys
           want=json.load(open(sys.argv[1]));got={r['t']:r['n'] for r in json.load(open(sys.argv[2]))[0]['results']}
           bad={t:(want[t],got.get(t)) for t in want if got.get(t)!=want[t]}
-          assert not bad,'restore drill parity failed: '+str(bad)
+          assert not bad,'restore drill parity failed (want, got): '+str(bad)
           print('restore drill parity ok:',len(want),'tables')
           PY
           echo "restore drill $drill: parity ok" | tee -a "$GITHUB_STEP_SUMMARY"
