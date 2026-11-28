@@ -1,0 +1,178 @@
+name: CairnStone /mcp auth P1 release (observe only)
+# One-purpose release: docs/MCP_AUTH_PROPOSAL.md (f55f037) phase P1. Adds migration 0028 (mcp_auth_observations,
+# additive) and MCP_AUTH_MODE=observe: callers of /mcp, /mcp-b and /mcp/core are recorded (credential KIND, identity
+# claims, client name); nothing is blocked; no bodies, tokens or credential values are stored. /mcp/core-auth unchanged.
+# GO: Jared in his main chat 2026-11-28 (AC1 msg:cairnstone-mcp-auth-p1-go-20261128-01); release confirmed in the
+# Slop Talk build session ("Check ac1 from grok and proceed").
+# Path: reviewed code only + full tests -> Time Travel bookmark + export -> restore drill into a throwaway D1 (exact
+# per-table parity, drill deleted) -> 0028 must be the ONLY pending migration -> apply -> nothing shrunk ->
+# rollback point -> deploy -> smoke (3 routes observed, core-auth not, no secrets) -> first report. Retire after.
+on:
+  push:
+    branches: [claude/stones-plan-review-plos9r]
+    paths: ['.github/workflows/mcp-auth-p1-release.yml']
+permissions:
+  contents: read
+concurrency:
+  group: cairnstone-release
+  cancel-in-progress: false
+env:
+  REVIEWED_SHA: 'e06feb1'
+  MAIN_BASE_SHA: '74aad1d'
+  DB_NAME: cairnstone-v6
+  DB_ID: 7c4ae99e-4ab0-44c3-afa3-3f1a2d64d319
+  BASE: https://cairnstone-v6.jaredtechfit.workers.dev
+  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+  CLOUDFLARE_ACCOUNT_ID: 280908cb4e54b81745740accf5f0500f
+  WRANGLER_SEND_METRICS: 'false'
+jobs:
+  release:
+    if: contains(github.event.head_commit.message, 'RELEASE-MCP-AUTH-P1')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - name: Reviewed code only; exact change set; full checks and tests
+        run: |
+          set -euo pipefail
+          git diff --quiet "$REVIEWED_SHA" HEAD -- src migrations wrangler.toml package.json \
+            || { echo "::error::code differs from reviewed commit $REVIEWED_SHA"; exit 1; }
+          changed="$(git diff --name-only "$MAIN_BASE_SHA" HEAD -- src migrations wrangler.toml package.json | sort | tr '\n' ' ')"
+          test "$changed" = "migrations/0028_mcp_auth_observations.sql src/index.js src/mcp-auth-observe.js wrangler.toml " \
+            || { echo "::error::unexpected files changed: $changed"; exit 1; }
+          grep -q '^MCP_AUTH_MODE = "observe"$' wrangler.toml
+          if sed 's/--.*//' migrations/0028_mcp_auth_observations.sql | grep -Eiq '\b(DROP|DELETE|UPDATE|INSERT|ALTER|REPLACE)\b'; then echo "::error::0028 must be CREATE ... IF NOT EXISTS only"; exit 1; fi
+          npm run check
+          node --test test/mcp-auth-observe.test.js test/grant-ownership.test.js
+      - name: Live identity and rollback point (current production version)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rel"
+          curl -fsS "$BASE/mcp" | python3 -c "import json,sys;d=json.load(sys.stdin);print('live',d.get('name'),d.get('version'))"
+          npx wrangler deployments list --name cairnstone-v6 > "$RUNNER_TEMP/rel/deployments-before.txt" 2>&1 || true
+          { echo "### Rollback point (before P1)"; echo '```'; head -30 "$RUNNER_TEMP/rel/deployments-before.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          npx wrangler d1 list --json > "$RUNNER_TEMP/rel/dbs.json"
+          python3 - "$RUNNER_TEMP/rel/dbs.json" <<'PY'
+          import json,os,sys
+          m=[d for d in json.load(open(sys.argv[1])) if d.get('name')==os.environ['DB_NAME']]
+          assert len(m)==1 and m[0].get('uuid')==os.environ['DB_ID'], 'live DB identity mismatch'
+          print('live DB name and id verified')
+          PY
+      - name: Backup - Time Travel bookmark and full export
+        run: |
+          set -euo pipefail
+          umask 077
+          npx wrangler d1 time-travel info "$DB_NAME" --json > "$RUNNER_TEMP/rel/bookmark.json"
+          python3 -c "import json;d=json.load(open('$RUNNER_TEMP/rel/bookmark.json'));print('bookmark',d.get('bookmark'))" | tee -a "$GITHUB_STEP_SUMMARY"
+          npx wrangler d1 export "$DB_NAME" --remote --output "$RUNNER_TEMP/rel/pre.sql" > "$RUNNER_TEMP/rel/export.log" 2>&1 || { tail -20 "$RUNNER_TEMP/rel/export.log"; exit 1; }
+          sha256sum "$RUNNER_TEMP/rel/pre.sql" | cut -c1-64 | sed 's/^/export sha256 /' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 - "$RUNNER_TEMP/rel/pre.sql" "$RUNNER_TEMP/rel/pre-counts.json" <<'PY'
+          import json,sqlite3,sys
+          c=sqlite3.connect(":memory:");c.executescript(open(sys.argv[1]).read())
+          assert c.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+          t=[r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND sql NOT LIKE '%VIRTUAL%' ORDER BY name")]
+          counts={x:c.execute(f'SELECT COUNT(*) FROM "{x}"').fetchone()[0] for x in t}
+          json.dump(counts,open(sys.argv[2],"w"));print(len(counts),"tables,",sum(counts.values()),"rows in export")
+          PY
+      - name: Restore drill into a new throwaway D1 (exact per-table parity)
+        run: |
+          set -euo pipefail
+          drill="cairnstone-drill-p1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          case "$drill" in cairnstone-drill-p1-[0-9]*-[0-9]*) ;; *) exit 1;; esac
+          npx wrangler d1 create "$drill" > "$RUNNER_TEMP/rel/drill.log" 2>&1
+          npx wrangler d1 execute "$drill" --remote --yes --file "$RUNNER_TEMP/rel/pre.sql" >> "$RUNNER_TEMP/rel/drill.log" 2>&1 || { tail -20 "$RUNNER_TEMP/rel/drill.log"; exit 1; }
+          python3 - "$RUNNER_TEMP/rel/pre-counts.json" > "$RUNNER_TEMP/rel/count.sql" <<'PY'
+          import json,sys
+          c=json.load(open(sys.argv[1]))
+          print(" UNION ALL ".join(f"SELECT '{t}' AS t, COUNT(*) AS n FROM \"{t}\"" for t in c)+";")
+          PY
+          npx wrangler d1 execute "$drill" --remote --json --file "$RUNNER_TEMP/rel/count.sql" > "$RUNNER_TEMP/rel/drill-counts.json"
+          python3 - "$RUNNER_TEMP/rel/pre-counts.json" "$RUNNER_TEMP/rel/drill-counts.json" <<'PY'
+          import json,sys
+          want=json.load(open(sys.argv[1]));got={r['t']:r['n'] for r in json.load(open(sys.argv[2]))[0]['results']}
+          bad={t:(want[t],got.get(t)) for t in want if got.get(t)!=want[t]}
+          assert not bad,'restore drill parity failed: '+str(bad)
+          print('restore drill parity ok:',len(want),'tables')
+          PY
+          echo "restore drill $drill: parity ok" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Delete this run's drill DB (always; exact name, never the live DB)
+        if: always()
+        run: |
+          set -euo pipefail
+          drill="cairnstone-drill-p1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          case "$drill" in cairnstone-drill-p1-[0-9]*-[0-9]*) ;; *) exit 1;; esac
+          npx wrangler d1 list --json > "$RUNNER_TEMP/dbs-cleanup.json"
+          id="$(python3 - "$RUNNER_TEMP/dbs-cleanup.json" "$drill" <<'PY'
+          import json,os,sys
+          dbs=json.load(open(sys.argv[1]));m=[d for d in dbs if d.get('name')==sys.argv[2]]
+          assert sys.argv[2]!=os.environ['DB_NAME'] and all(d.get('uuid')!=os.environ['DB_ID'] for d in m),'refusing: drill matches live'
+          print(m[0]['uuid'] if m else '')
+          PY
+          )"
+          if [ -z "$id" ]; then echo "no drill DB to delete"; exit 0; fi
+          npx wrangler d1 delete "$drill" --skip-confirmation
+          echo "drill $drill deleted" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Only 0028 may be pending; apply it; nothing shrunk
+        run: |
+          set -euo pipefail
+          npx wrangler d1 migrations list "$DB_NAME" --remote --config wrangler.toml > "$RUNNER_TEMP/rel/pending.txt" 2>&1 || true
+          cat "$RUNNER_TEMP/rel/pending.txt"
+          pending="$(grep -oE '[0-9]{4}_[A-Za-z0-9_]+\.sql' "$RUNNER_TEMP/rel/pending.txt" | sort -u | tr '\n' ' ')"
+          test "$pending" = "0028_mcp_auth_observations.sql " || { echo "::error::expected exactly 0028 pending, got: $pending"; exit 1; }
+          npx wrangler d1 migrations apply "$DB_NAME" --remote --config wrangler.toml
+          npx wrangler d1 execute "$DB_NAME" --remote --json --file "$RUNNER_TEMP/rel/count.sql" > "$RUNNER_TEMP/rel/post-counts.json"
+          python3 - "$RUNNER_TEMP/rel/pre-counts.json" "$RUNNER_TEMP/rel/post-counts.json" <<'PY'
+          import json,sys
+          want=json.load(open(sys.argv[1]));got={r['t']:r['n'] for r in json.load(open(sys.argv[2]))[0]['results']}
+          shrunk={t:(want[t],got.get(t)) for t in want if got.get(t) is None or got[t]<want[t]}
+          assert not shrunk,'tables missing or shrunk: '+str(shrunk)
+          print('nothing missing or shrunk:',len(want),'tables')
+          PY
+          npx wrangler d1 execute "$DB_NAME" --remote --json --command "SELECT name FROM sqlite_master WHERE type='table' AND name='mcp_auth_observations'" | grep -q mcp_auth_observations
+          echo "0028 applied; nothing missing or shrunk" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Deploy (MCP_AUTH_MODE=observe from wrangler.toml; bindings and secrets unchanged)
+        run: |
+          set -euo pipefail
+          npx wrangler deploy --config wrangler.toml 2>&1 | tee "$RUNNER_TEMP/rel/deploy.log" | grep -E "Uploaded|Deployed|Current Version ID|MCP_AUTH_MODE" || true
+          grep -E "Current Version ID" "$RUNNER_TEMP/rel/deploy.log" | sed 's/^/new /' >> "$GITHUB_STEP_SUMMARY"
+      - name: Smoke - three routes observed, core-auth not, no secrets stored
+        run: |
+          set -euo pipefail
+          UA="cairnstone-p1-smoke/${GITHUB_RUN_ID}"
+          sleep 8
+          for p in /mcp /mcp-b /mcp/core /mcp/core-auth; do
+            curl -fsS -o /dev/null -X POST "$BASE$p" -H 'content-type: application/json' -H 'accept: application/json' -H "user-agent: $UA" \
+              -H 'authorization: Bearer smoke-not-a-real-token-zz' \
+              --data '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' || true
+          done
+          curl -fsS "$BASE/mcp" | python3 -c "import json,sys;d=json.load(sys.stdin);print('live after',d.get('name'),d.get('version'))"
+          sleep 6
+          npx wrangler d1 execute "$DB_NAME" --remote --json --command "SELECT route, credential_kind, credential_result, rpc_method, claims_json, user_agent FROM mcp_auth_observations WHERE user_agent = '$UA'" > "$RUNNER_TEMP/rel/smoke.json"
+          python3 - "$RUNNER_TEMP/rel/smoke.json" <<'PY'
+          import json,sys
+          rows=json.load(open(sys.argv[1]))[0]['results'];routes=sorted({r['route'] for r in rows})
+          assert routes==['/mcp','/mcp-b','/mcp/core'],'observed routes: '+str(routes)
+          assert all(r['credential_kind']=='bearer_other' and r['credential_result']=='would_fail' for r in rows)
+          assert 'smoke-not-a-real-token' not in json.dumps(rows),'a credential value was stored'
+          print('PASS: /mcp, /mcp-b, /mcp/core observed; /mcp/core-auth not; credential stored as kind only')
+          PY
+      - name: First observe report (no secrets; kinds and client names only)
+        run: |
+          set -euo pipefail
+          npx wrangler d1 execute "$DB_NAME" --remote --json --command "SELECT route, COALESCE(client_name, substr(user_agent,1,60)) AS client, credential_kind, credential_result, SUM(is_write) AS writes, COUNT(*) AS calls FROM mcp_auth_observations GROUP BY 1,2,3,4 ORDER BY calls DESC LIMIT 40" > "$RUNNER_TEMP/rel/report.json"
+          python3 - "$RUNNER_TEMP/rel/report.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json,sys
+          rows=json.load(open(sys.argv[1]))[0]['results']
+          print("### Observe report so far\n\n| route | client | credential | result | writes | calls |\n|---|---|---|---|---|---|")
+          for r in rows: print(f"| {r['route']} | {r['client']} | {r['credential_kind']} | {r['credential_result']} | {r['writes']} | {r['calls']} |")
+          PY
+      - name: Remove exports from the runner
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/rel"
