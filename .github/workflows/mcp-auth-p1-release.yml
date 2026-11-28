@@ -33,7 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 50
+          fetch-depth: 10
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -42,6 +42,8 @@ jobs:
       - name: Reviewed code only; exact change set; full checks and tests
         run: |
           set -euo pipefail
+          # Fetch only the main base commit (depth 1); keeps the checkout as in earlier P1 runs (run 46189866086).
+          git cat-file -e "$MAIN_BASE_SHA^{commit}" 2>/dev/null || git fetch -q --depth=1 origin 74aad1d80bf7b17546a94d43a666b3e78578e2ee
           git diff --quiet "$REVIEWED_SHA" HEAD -- src migrations wrangler.toml package.json \
             || { echo "::error::code differs from reviewed commit $REVIEWED_SHA"; exit 1; }
           changed="$(git diff --name-only "$MAIN_BASE_SHA" HEAD -- src migrations wrangler.toml package.json | sort | tr '\n' ' ')"
