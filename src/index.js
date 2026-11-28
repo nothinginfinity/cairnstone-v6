@@ -1,4 +1,5 @@
 import { parse as babelParse } from "@babel/parser";
+import { observeMcpRequest } from "./mcp-auth-observe.js";
 import {
   createRepoStonesFromBody as createRepoStonesRuntimeFromBody,
   fetchGitHubRepoTree
@@ -331,18 +332,18 @@ const AUTH_CORE_TOOL_NAMES = Object.freeze(new Set([
 ]));
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     try {
       if (request.method === "OPTIONS") return withCors(new Response(null, { status: 204 }));
-      if (url.pathname === "/mcp") return handleMcp(request, env, url);
-      if (url.pathname === "/mcp/core") return handleMcp(request, env, url, { core: true });
+      if (url.pathname === "/mcp") return handleMcp(request, env, url, { ctx });
+      if (url.pathname === "/mcp/core") return handleMcp(request, env, url, { core: true, ctx });
       // Client-catalog-cache workaround (AC1 thread cairnstone-conversation-2026-09-06b,
       // "MCP Twin Phase 1 PASS"): identical full-catalog surface as /mcp under a second
       // path, so a client that dedupes/caches tools/list by connector URL can add this as
       // a distinct connector and force a fresh tools/list fetch after a tool-schema deploy.
       // No new logic, no new bindings, no new identity -- same handleMcp, same env, same D1/R2.
-      if (url.pathname === "/mcp-b") return handleMcp(request, env, url);
+      if (url.pathname === "/mcp-b") return handleMcp(request, env, url, { ctx });
       // V7.7.10i.1 additive authenticated Core canary. Legacy routes above are unchanged.
       // Deploy / required-mode / runtime bump are NOT authorized by this slice.
       if (url.pathname === "/mcp/core-auth") return handleMcp(request, env, url, { core: true, auth: true });
@@ -1272,6 +1273,12 @@ async function handleMcp(request, env, url, options = {}) {
     rpc = await request.json();
   } catch (error) {
     return mcpRespond(request, rpcError(null, -32700, "Parse error"), sessionId, 400);
+  }
+
+  // /mcp auth P1 (observe only): record caller credential kind + identity claims on the
+  // unauthenticated routes. Never blocks or alters the response; off unless MCP_AUTH_MODE=observe.
+  if (!auth) {
+    await observeMcpRequest(request, env, url, rpc, { props: options.ctx?.props || null, sessionId, ctx: options.ctx || null });
   }
 
   // V7.7.10i.1: once a protected tool request reaches core-auth, authentication

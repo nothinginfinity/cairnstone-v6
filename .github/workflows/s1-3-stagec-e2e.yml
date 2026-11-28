@@ -41,7 +41,7 @@ jobs:
       cancel-in-progress: false
     env:
       SOURCE_SHA: ${{ github.event.inputs.source_sha }}
-      ALLOWED_SOURCE_SHA: ce565ef97eb7b5a6847679604e1abb42daaef700
+      ALLOWED_SOURCE_SHA: e06feb1bae11eceafb1359c1f93b1d1b58af2a2c
     steps:
       - name: Validate inputs
         shell: bash

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { evaluatePinSurface, readPinSurface, REVIEWED_TOOLING, PIN_WORKFLOWS } from "../scripts/staging/s1-3-pin-surface.mjs";
 
-const BASE = "ce565ef97eb7b5a6847679604e1abb42daaef700";
+const BASE = "e06feb1bae11eceafb1359c1f93b1d1b58af2a2c";
 const wf = (sha) => `env:\n  ALLOWED_SOURCE_SHA: ${sha}\n`;
 const good = () => Object.fromEntries(PIN_WORKFLOWS.map((f) => [f, wf(BASE)]));
 
@@ -32,7 +32,7 @@ test("pin surface: workflow source pins must equal BASE exactly (weakening or re
 });
 
 test("pin surface: abbreviated or non-ancestor base and unreadable input fail closed", () => {
-  assert.ok(evaluatePinSurface({ base: "ce565ef", changed: [], workflowTexts: good() }).errors.includes("base_not_full_sha"));
+  assert.ok(evaluatePinSurface({ base: "e06feb1", changed: [], workflowTexts: good() }).errors.includes("base_not_full_sha"));
   assert.ok(evaluatePinSurface({ base: BASE, changed: [], workflowTexts: good(), baseIsAncestor: false }).errors.includes("base_not_ancestor_of_head"));
   assert.ok(evaluatePinSurface({ base: BASE, changed: undefined, workflowTexts: good() }).errors.includes("changed_unreadable"));
 });

@@ -8,6 +8,9 @@ CAIRNSTONE_BOOTSTRAP_DEFAULT_MODE = "optimized_sparse"
 CORE_AUTH_ENFORCEMENT = "shadow"
 CORE_AUTH_DCR_ENABLED = "true"
 CORE_AUTH_DCR_MAX_ACTIVE_CLIENTS = "25"
+# /mcp auth P1 (docs/MCP_AUTH_PROPOSAL.md): observe-only caller logging on /mcp, /mcp-b, /mcp/core.
+# "off" rolls it back. Later modes are P3 and not recognised by this build.
+MCP_AUTH_MODE = "observe"
 
 [observability]
 enabled = true
