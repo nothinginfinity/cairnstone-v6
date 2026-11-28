@@ -38,7 +38,9 @@ export const AUTHENTICATOR_METHOD_ASSURANCE = Object.freeze({
 export const CHECKED_CALLER_ASSERTION_FIELDS = Object.freeze([
   "from",
   "recipient_id",
-  "actor_id"
+  "actor_id",
+  // 2026-11-28 grant-ownership fix: an authenticated caller can only grant as itself (or an authorized alias).
+  "grantor_actor_id"
 ]);
 
 export const STRICT_CALLER_IDENTITY_FIELDS = Object.freeze([

@@ -499,6 +499,33 @@ async function maybeNotifyGrant(env, deps, grant) {
   };
 }
 
+// {ok:true} when grantor may grant object_ref; only stone refs are ownership-checked (other ref kinds
+// have no recorded owner and keep their previous behaviour).
+export async function checkGrantOwnership(db, objectRef, grantorActorId) {
+  const refNorm = normalizeObjectRef(objectRef);
+  if (!refNorm.ok || refNorm.kind !== "stone") return { ok: true };
+  const hash = String(refNorm.object_ref).slice("stone:".length);
+  const row = await db.prepare("SELECT hash, author, stone_json FROM stones WHERE hash = ?").bind(hash).first();
+  if (!row) return { ok: false, error: "object_not_found", object_ref: refNorm.object_ref };
+  const grantor = String(grantorActorId || "").trim();
+  if (grantor && grantor === String(row.author || "").trim()) return { ok: true, owner_basis: "author" };
+  let delegates = [];
+  try {
+    const stone = typeof row.stone_json === "string" ? JSON.parse(row.stone_json) : null;
+    const list = stone?.metadata?.grant_delegates;
+    if (Array.isArray(list)) delegates = list.filter(x => typeof x === "string").map(x => x.trim());
+  } catch {
+    delegates = [];
+  }
+  if (grantor && delegates.includes(grantor)) return { ok: true, owner_basis: "grant_delegate" };
+  return {
+    ok: false,
+    error: "grantor_not_owner",
+    object_ref: refNorm.object_ref,
+    hint: "Only the stone's author, or an actor listed in the stone's metadata.grant_delegates, can grant access to it."
+  };
+}
+
 export async function createAccessGrantFromBody(body = {}, env = {}, deps = {}) {
   const bindings = envDb(env);
   if (!bindings.ok) return bindings;
@@ -510,6 +537,14 @@ export async function createAccessGrantFromBody(body = {}, env = {}, deps = {}) 
     if (!alias.ok) return grantor;
     body = { ...body, grantor_actor_id: alias.value };
   }
+
+  // Grant ownership (2026-11-28): a stone can only be granted by its author, or by an actor the stone
+  // itself names in metadata.grant_delegates (e.g. slop-talk:board for stones it creates for forum agents).
+  // On the authenticated /mcp/core-auth path grantor_actor_id is also bound to the caller (core-auth
+  // CHECKED_CALLER_ASSERTION_FIELDS). Legacy /mcp has no caller authentication, so there this check stops
+  // accidental or naive cross-owner grants but cannot stop a caller who claims to be the author.
+  const owner = await checkGrantOwnership(bindings.db, body.object_ref, body.grantor_actor_id || body.actor_id);
+  if (!owner.ok) return { ...owner, ...authorityClosedFields() };
 
   const created = await createAccessGrant(bindings.db, {
     grant_id: body.grant_id,
