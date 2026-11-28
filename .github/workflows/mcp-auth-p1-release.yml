@@ -114,10 +114,34 @@ jobs:
               elif k.startswith(("INSERT","REPLACE")): phase["rows"].append(s)
               elif k.startswith(("CREATE INDEX","CREATE UNIQUE","CREATE TRIGGER","CREATE VIEW")): phase["post"].append(s)
               else: raise SystemExit("unexpected statement in export: "+s[:80])
+          # D1 applies defer_foreign_keys per batch, so rows must load parents first (run 46188392533:
+          # FOREIGN KEY constraint failed). Order tables by their REFERENCES (topological; cycles keep file order).
+          tname=lambda s: re.match(r'\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`\[]?([^"`\]\s(]+)',s,re.I).group(1)
+          deps={tname(s):{d for d in re.findall(r'REFERENCES\s+["`\[]?([^"`\]\s(]+)',s,re.I)} for s in phase["tables"]}
+          order,seen,stack=[],set(),set()
+          def visit(t):
+              if t in seen or t in stack or t not in deps: return
+              stack.add(t)
+              for d in sorted(deps[t]-{t}): visit(d)
+              stack.discard(t);seen.add(t);order.append(t)
+          for t in deps: visit(t)
+          rank={t:i for i,t in enumerate(order)}
+          rowtable=lambda s: re.match(r'\s*(?:INSERT|REPLACE)\s+(?:OR\s+\w+\s+)?INTO\s+["`\[]?([^"`\]\s(]+)',s,re.I).group(1)
+          phase["rows"].sort(key=lambda s: rank.get(rowtable(s),len(rank)))
           with open(sys.argv[2],"w",encoding="utf-8") as f:
               for p in ("pragma","tables","rows","post"):
                   for s in phase[p]: f.write(s+"\n")
-          print({p:len(v) for p,v in phase.items()})
+          print({p:len(v) for p,v in phase.items()},"table order by FK:",order[:12],"...")
+          PY
+          # Real orphan rows in live would also fail the drill: find them locally first and name the tables.
+          python3 - "$RUNNER_TEMP/rel/ordered.sql" <<'PY'
+          import sqlite3,sys
+          c=sqlite3.connect(":memory:");c.executescript(open(sys.argv[1],encoding="utf-8").read())
+          bad=c.execute("PRAGMA foreign_key_check").fetchall()
+          if bad:
+              from collections import Counter
+              raise SystemExit("live data has FK orphans (not a backup bug): "+str(Counter((r[0],r[2]) for r in bad).most_common(10)))
+          print("no foreign-key orphans in the backup")
           PY
           mv "$RUNNER_TEMP/rel/ordered.sql" "$RUNNER_TEMP/rel/pre.sql"
           sha256sum "$RUNNER_TEMP/rel/pre.sql" | cut -c1-64 | sed 's/^/export sha256 /' | tee -a "$GITHUB_STEP_SUMMARY"
