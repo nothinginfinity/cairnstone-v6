@@ -92,6 +92,34 @@ jobs:
               || { echo "::error::export of table $t failed"; tail -8 "$RUNNER_TEMP/rel/export.log"; exit 1; }
             cat "$RUNNER_TEMP/rel/t.sql" >> "$RUNNER_TEMP/rel/pre.sql"; echo >> "$RUNNER_TEMP/rel/pre.sql"
           done < "$RUNNER_TEMP/rel/tables.txt"
+          # Per-table exports carry each table's indexes/triggers; triggers (e.g. the 0026 event-journal write hooks)
+          # can name tables exported later and would fire during the load (run 46187919135: no such table:
+          # main.workspaces). Re-order into phases: all CREATE TABLE, then all rows, then indexes/views/triggers.
+          python3 - "$RUNNER_TEMP/rel/pre.sql" "$RUNNER_TEMP/rel/ordered.sql" <<'PY'
+          import re,sqlite3,sys
+          stmts,buf=[],""
+          for line in open(sys.argv[1],encoding="utf-8"):
+              buf+=line
+              if sqlite3.complete_statement(buf):
+                  s=buf.strip()
+                  if s: stmts.append(s)
+                  buf=""
+          assert not buf.strip(),"trailing incomplete statement in export"
+          kind=lambda s: (re.match(r"\s*(\w+)(?:\s+(?:UNIQUE\s+)?(\w+))?",s,re.I).group(0) or "").upper()
+          phase={"tables":[],"rows":[],"post":[],"pragma":[]}
+          for s in stmts:
+              k=kind(s)
+              if k.startswith("PRAGMA"): phase["pragma"].append(s)
+              elif k.startswith("CREATE TABLE"): phase["tables"].append(s)
+              elif k.startswith(("INSERT","REPLACE")): phase["rows"].append(s)
+              elif k.startswith(("CREATE INDEX","CREATE UNIQUE","CREATE TRIGGER","CREATE VIEW")): phase["post"].append(s)
+              else: raise SystemExit("unexpected statement in export: "+s[:80])
+          with open(sys.argv[2],"w",encoding="utf-8") as f:
+              for p in ("pragma","tables","rows","post"):
+                  for s in phase[p]: f.write(s+"\n")
+          print({p:len(v) for p,v in phase.items()})
+          PY
+          mv "$RUNNER_TEMP/rel/ordered.sql" "$RUNNER_TEMP/rel/pre.sql"
           sha256sum "$RUNNER_TEMP/rel/pre.sql" | cut -c1-64 | sed 's/^/export sha256 /' | tee -a "$GITHUB_STEP_SUMMARY"
           python3 - "$RUNNER_TEMP/rel/pre.sql" "$RUNNER_TEMP/rel/pre-counts.json" <<'PY'
           import json,sqlite3,sys
