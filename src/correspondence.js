@@ -1239,10 +1239,12 @@ function recipientIds(value) {
   return [...new Set(list.map((item, index) => actorId(item, `to[${index}]`)))].sort();
 }
 
+// AC1 registry S1: same rule and error prefix, plus a hint (Grok mobile tried "grok_mobile_agent", 2026-11-29).
+const ACTOR_ID_HINT = "AC1 ids look like <kind>:<name>, e.g. slop-agent:grok_mobile_agent or grok-bot:cairnstone-v6";
 function actorId(value, name) {
   const text = opaqueId(value, name);
-  if (!text.includes(":")) throw new Error(`Invalid actor id: ${name}`);
-  if (!/^[A-Za-z][A-Za-z0-9_-]*:[A-Za-z0-9][A-Za-z0-9._:@/-]*$/.test(text)) throw new Error(`Invalid actor id: ${name}`);
+  if (!text.includes(":")) throw new Error(`Invalid actor id: ${name}. ${ACTOR_ID_HINT}`);
+  if (!/^[A-Za-z][A-Za-z0-9_-]*:[A-Za-z0-9][A-Za-z0-9._:@/-]*$/.test(text)) throw new Error(`Invalid actor id: ${name}. ${ACTOR_ID_HINT}`);
   return text;
 }
 

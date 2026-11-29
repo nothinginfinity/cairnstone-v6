@@ -1,5 +1,6 @@
 import { parse as babelParse } from "@babel/parser";
 import { observeMcpRequest } from "./mcp-auth-observe.js";
+import { observeAc1Registry } from "./ac1-registry.js";
 import {
   createRepoStonesFromBody as createRepoStonesRuntimeFromBody,
   fetchGitHubRepoTree
@@ -1279,6 +1280,8 @@ async function handleMcp(request, env, url, options = {}) {
   // unauthenticated routes. Never blocks or alters the response; off unless MCP_AUTH_MODE=observe.
   if (!auth) {
     await observeMcpRequest(request, env, url, rpc, { props: options.ctx?.props || null, sessionId, ctx: options.ctx || null });
+    // AC1 registry S1 (observe only): count AC1 calls that touch unregistered ids. Off unless AC1_REGISTRY_MODE=observe.
+    await observeAc1Registry(request, env, url, rpc, { ctx: options.ctx || null });
   }
 
   // V7.7.10i.1: once a protected tool request reaches core-auth, authentication
