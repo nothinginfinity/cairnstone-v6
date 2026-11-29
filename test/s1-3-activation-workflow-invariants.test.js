@@ -92,7 +92,7 @@ test("plan workflow: read-only, no wrangler, no deploy", () => {
 });
 
 test("existing deploy workflows pin the reviewed merged main source exactly, including the Stage C driver; activation is manual-only", () => {
-  const reviewedSourceSha = "e06feb1bae11eceafb1359c1f93b1d1b58af2a2c";
+  const reviewedSourceSha = "4bc19c98bcc0a85d3ef55a15863671fbdf0e69ac";
   for (const f of ["s1-3-staging-deploy-v2", "s1-3stagec-e2e".replace("s1-3stagec", "s1-3-stagec")]) {
     const t = read(`.github/workflows/${f}.yml`).toString("utf8");
     assert.match(t, /ALLOWED_SOURCE_SHA: [0-9a-f]{40}/);
@@ -107,7 +107,7 @@ test("existing deploy workflows pin the reviewed merged main source exactly, inc
 test("plan workflow: pin-surface guard runs first, with full history, the full reviewed base, and no Cloudflare credentials", () => {
   const code = wfs["s1-3-staging-activation-plan"];
   assert.match(code, /fetch-depth: 0/);
-  const guard = code.indexOf("s1-3-pin-surface.mjs --base e06feb1bae11eceafb1359c1f93b1d1b58af2a2c");
+  const guard = code.indexOf("s1-3-pin-surface.mjs --base 4bc19c98bcc0a85d3ef55a15863671fbdf0e69ac");
   const plan = code.indexOf("s1-3-activation.mjs plan");
   assert.ok(guard > 0 && plan > guard, "guard precedes the live read-only plan");
   const guardStep = code.slice(code.lastIndexOf("- name:", guard), code.indexOf("- name:", guard));
