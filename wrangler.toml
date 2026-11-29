@@ -14,6 +14,8 @@ MCP_AUTH_MODE = "observe"
 # AC1 recipient registry S1 (docs/AC1_AGENT_INBOXES_PROPOSAL.md): observe-only count of unregistered ids.
 # "off" rolls it back. Enforcement (S5) is not recognised by this build.
 AC1_REGISTRY_MODE = "observe"
+# P2-props: service-binding callers whose ctx.props.caller is trusted (comma-separated). Observe only.
+MCP_TRUSTED_BINDINGS = "slop-talk:board"
 
 [observability]
 enabled = true

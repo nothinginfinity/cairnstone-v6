@@ -25,9 +25,26 @@ async function sha16(text) {
   return [...new Uint8Array(d)].slice(0, 8).map(b => b.toString(16).padStart(2, "0")).join("");
 }
 
+// P2-props (docs/AC1_AGENT_INBOXES_PROPOSAL.md §4.1, docs/MCP_AUTH_PROPOSAL.md §3.2; GO: Jared, AC1
+// msg:agent-ac1-inboxes-p2props-repin-go-20261129-01). A service binding's ctx.props can only be set by someone
+// who can deploy the CALLING Worker in this account, so no secret is involved. MCP_TRUSTED_BINDINGS is the
+// owner-maintained allowlist of caller names (comma-separated). Observe only: nothing is granted or refused here.
+const CALLER_RE = /^[A-Za-z][A-Za-z0-9_-]*:[A-Za-z0-9][A-Za-z0-9._:@/-]{0,126}$/;
+export function trustedBindings(env) {
+  const raw = typeof env?.MCP_TRUSTED_BINDINGS === "string" ? env.MCP_TRUSTED_BINDINGS : "";
+  return new Set(raw.split(",").map(s => s.trim()).filter(s => CALLER_RE.test(s)));
+}
+/** The trusted caller name from service-binding props, or null. For later phases; P2-props only observes it. */
+export function trustedBindingCaller(env, props) {
+  const caller = props && typeof props.caller === "string" ? props.caller.trim() : "";
+  return caller && CALLER_RE.test(caller) && trustedBindings(env).has(caller) ? caller : null;
+}
+
 // Credential KIND only; the value is never stored or returned.
 export async function classifyCredential(request, env, url, props) {
-  if (props && typeof props.caller === "string" && props.caller) return { kind: "service_binding_props", result: "unchecked", caller: clip(props.caller, 128) };
+  if (props && typeof props.caller === "string" && props.caller) {
+    return { kind: "service_binding_props", result: trustedBindingCaller(env, props) ? "would_pass" : "would_fail", caller: clip(props.caller, 128) };
+  }
   const header = request.headers.get("authorization") || "";
   const m = header.match(/^Bearer\s+(.+)$/i);
   if (!m) return { kind: "none", result: "none" };
