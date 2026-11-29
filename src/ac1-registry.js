@@ -81,3 +81,78 @@ export async function observeAc1Registry(request, env, url, rpc, { ctx = null } 
     if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task); else await task;
   } catch { /* observe only: never affect the request */ }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// S2: ownership. Proposal docs/AC1_AGENT_INBOXES_PROPOSAL.md §4.3 (GO: the user in session, 2026-11-29).
+// A read-protected AC1 id may only be read, or sent as, by its owner principal. In S2 the only protected ids are
+// slop-agent:* (owner slop-talk:board, proven by service-binding ctx.props via MCP_TRUSTED_BINDINGS). A slop-agent:
+// id that is not registered yet is treated the same way, so no agent inbox is ever open. Legacy ids stay open
+// until S4 sets read_protected per id. Switch: AC1_OWNERSHIP_MODE = "off" (default) | "enforce".
+export const AC1_OWNERSHIP_MODES = Object.freeze(["off", "enforce"]);
+export const SLOP_AGENT_PREFIX = "slop-agent:";
+export const SLOP_BOARD_PRINCIPAL = "slop-talk:board";
+const OWNED_IDENTITY_FIELDS = Object.freeze(["recipient_id", "actor_id", "from", "principal_actor_id", "worker_actor_id", "grantor_actor_id"]);
+const READ_FIELDS = new Set(["recipient_id"]);
+
+export function ac1OwnershipMode(env) {
+  const raw = typeof env?.AC1_OWNERSHIP_MODE === "string" ? env.AC1_OWNERSHIP_MODE.trim().toLowerCase() : "off";
+  return AC1_OWNERSHIP_MODES.includes(raw) ? raw : "off";
+}
+
+/** Returns null when allowed, or a refusal that reveals nothing about the inbox. Applies to every tool. */
+export async function ac1OwnershipGate(name, args, env, { caller = null } = {}) {
+  if (ac1OwnershipMode(env) !== "enforce" || !args || typeof args !== "object" || Array.isArray(args)) return null;
+  const named = [];
+  for (const f of OWNED_IDENTITY_FIELDS) {
+    const v = args[f];
+    if (typeof v === "string" && v.trim()) named.push({ field: f, id: v.trim() });
+  }
+  if (!named.length) return null;
+  let rows = new Map();
+  try {
+    const ids = [...new Set(named.map(n => n.id))];
+    const res = await env.CAIRNSTONE_DB.prepare(`SELECT recipient_id, owner_principal, read_protected FROM ac1_recipients WHERE recipient_id IN (${ids.map(() => "?").join(",")})`).bind(...ids).all();
+    rows = new Map((res?.results || []).map(r => [r.recipient_id, r]));
+  } catch {
+    if (named.some(n => n.id.startsWith(SLOP_AGENT_PREFIX))) return { ok: false, error: "ac1_registry_unavailable", status: 503 };
+    return null;
+  }
+  for (const { field, id } of named) {
+    const row = rows.get(id) || (id.startsWith(SLOP_AGENT_PREFIX) ? { owner_principal: SLOP_BOARD_PRINCIPAL, read_protected: 1 } : null);
+    if (!row || Number(row.read_protected) !== 1) continue;
+    if (caller && caller === row.owner_principal) continue;
+    return READ_FIELDS.has(field)
+      ? { ok: false, error: "inbox_not_owned", status: 403, hint: "This AC1 inbox can only be read by its owner." }
+      : { ok: false, error: "sender_not_owned", status: 403, field, hint: "Only the owner of this AC1 id may act as it." };
+  }
+  return null;
+}
+
+// Board-only registry tools (dispatch-only: not advertised in tools/list). The caller must be the trusted
+// service-binding principal slop-talk:board; nothing else can reach them.
+const SLOP_AGENT_ID_RE = /^slop-agent:[a-z0-9][a-z0-9_]{0,63}$/;
+export const AC1_BOARD_TOOLS = Object.freeze(["cairnstone_ac1_recipient_register", "cairnstone_ac1_recipients_list"]);
+
+export async function ac1BoardTool(name, args = {}, env, { caller = null, now = new Date() } = {}) {
+  if (caller !== SLOP_BOARD_PRINCIPAL) return { ok: false, error: "board_only", status: 403 };
+  if (!env?.CAIRNSTONE_DB) return { ok: false, error: "ac1_registry_unavailable", status: 503 };
+  if (name === "cairnstone_ac1_recipient_register") {
+    const id = typeof args.recipient_id === "string" ? args.recipient_id.trim() : "";
+    const account = typeof args.forum_account === "string" ? args.forum_account.trim().slice(0, 128) : "";
+    if (!SLOP_AGENT_ID_RE.test(id)) return { ok: false, error: "invalid_recipient_id", hint: "slop-agent:<username> only" };
+    if (!account) return { ok: false, error: "forum_account_required" };
+    const t = now.toISOString();
+    const r = await env.CAIRNSTONE_DB.prepare(`INSERT OR IGNORE INTO ac1_recipients
+      (recipient_id, owner_principal, kind, source, forum_account, status, alias_of, read_protected, note, created_by, created_at, updated_at)
+      VALUES (?, ?, 'agent', 'slop-talk', ?, 'active', NULL, 1, 'registered by the Slop Talk board', ?, ?, ?)`).bind(id, SLOP_BOARD_PRINCIPAL, account, caller, t, t).run();
+    const row = await env.CAIRNSTONE_DB.prepare("SELECT recipient_id, owner_principal, status, read_protected FROM ac1_recipients WHERE recipient_id = ?").bind(id).first();
+    if (!row || row.owner_principal !== SLOP_BOARD_PRINCIPAL) return { ok: false, error: "recipient_owned_elsewhere" };
+    return { ok: true, recipient_id: id, created: Number(r?.meta?.changes || r?.changes || 0) > 0, status: row.status };
+  }
+  if (name === "cairnstone_ac1_recipients_list") {
+    const limit = Math.min(Math.max(Number.parseInt(args.limit, 10) || 200, 1), 500);
+    const res = await env.CAIRNSTONE_DB.prepare("SELECT recipient_id, owner_principal, kind, status, alias_of, read_protected FROM ac1_recipients ORDER BY owner_principal, recipient_id LIMIT ?").bind(limit).all();
+    return { ok: true, recipients: res?.results || [] };
+  }
+  return { ok: false, error: "unknown_tool", name };
+}

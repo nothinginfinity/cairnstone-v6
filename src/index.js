@@ -1,6 +1,7 @@
 import { parse as babelParse } from "@babel/parser";
 import { observeMcpRequest } from "./mcp-auth-observe.js";
-import { observeAc1Registry } from "./ac1-registry.js";
+import { observeAc1Registry, ac1OwnershipGate, ac1BoardTool, AC1_BOARD_TOOLS } from "./ac1-registry.js";
+import { trustedBindingCaller } from "./mcp-auth-observe.js";
 import {
   createRepoStonesFromBody as createRepoStonesRuntimeFromBody,
   fetchGitHubRepoTree
@@ -1284,6 +1285,9 @@ async function handleMcp(request, env, url, options = {}) {
     await observeAc1Registry(request, env, url, rpc, { ctx: options.ctx || null });
   }
 
+  // P2-props / AC1 S2: the trusted service-binding caller (ctx.props.caller in MCP_TRUSTED_BINDINGS), or null.
+  const bindingCaller = trustedBindingCaller(env, options.ctx?.props || null);
+
   // V7.7.10i.1: once a protected tool request reaches core-auth, authentication
   // is never optional. Ladder controls admission/publication only.
   let authContext = null;
@@ -1324,7 +1328,7 @@ async function handleMcp(request, env, url, options = {}) {
     // portable_fallback_required:true rather than guessing at delivery.
     const results = [];
     for (const item of rpc) {
-      const dispatched = await handleMcpRpc(item, env, { core, sessionId, auth, authContext });
+      const dispatched = await handleMcpRpc(item, env, { core, sessionId, auth, authContext, bindingCaller });
       if (!dispatched) continue;
       const result = dispatched.rpcResult ? annotateNotificationDelivery(dispatched.rpcResult, false) : dispatched;
       results.push(result);
@@ -1333,7 +1337,7 @@ async function handleMcp(request, env, url, options = {}) {
     return mcpRespond(request, results, sessionId);
   }
 
-  const dispatched = await handleMcpRpc(rpc, env, { core, sessionId, auth, authContext });
+  const dispatched = await handleMcpRpc(rpc, env, { core, sessionId, auth, authContext, bindingCaller });
   if (!dispatched) return withSession(withCors(new Response(null, { status: 202 })), sessionId);
   const notifications = Array.isArray(dispatched.notifications) ? dispatched.notifications : [];
   let result = dispatched.rpcResult ? dispatched.rpcResult : dispatched;
@@ -1418,6 +1422,7 @@ export async function handleMcpRpc(rpc, env, options = {}) {
   const core = options.core === true;
   const auth = options.auth === true;
   const authContext = options.authContext || null;
+  const bindingCaller = typeof options.bindingCaller === "string" ? options.bindingCaller : null;
   const sessionId = options.sessionId || null;
   const id = rpc && Object.prototype.hasOwnProperty.call(rpc, "id") ? rpc.id : null;
   const method = rpc && rpc.method;
@@ -1493,7 +1498,7 @@ export async function handleMcpRpc(rpc, env, options = {}) {
           isError: true
         });
       }
-      const output = await callMcpTool(name, args, env, { authContext });
+      const output = await callMcpTool(name, args, env, { authContext, bindingCaller });
       return rpcResult(id, {
         content: [{ type: "text", text: JSON.stringify(output, null, 2) }],
         isError: output && output.ok === false
@@ -1642,6 +1647,11 @@ async function callMcpTool(name, args, env, options = {}) {
   // Default OFF (AC1_REALM_GUARD); authenticated calls are bound by assertCallerIdentity below.
   const realmDenied = applyRealmGuard(name, args, env, { authContext });
   if (realmDenied) return realmDenied;
+  // AC1 S2: read-protected ids (slop-agent:*) may only be read or acted as by their owner principal.
+  const bindingCaller = typeof options.bindingCaller === "string" ? options.bindingCaller : null;
+  if (AC1_BOARD_TOOLS.includes(name)) return ac1BoardTool(name, args, env, { caller: bindingCaller });
+  const ownershipDenied = await ac1OwnershipGate(name, args, env, { caller: bindingCaller });
+  if (ownershipDenied) return ownershipDenied;
   if (authContext) {
     const asserted = assertCallerIdentity(args, authContext);
     if (!asserted.ok) {

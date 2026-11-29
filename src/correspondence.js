@@ -184,6 +184,24 @@ export const GET_NOTES_TOOL_DEFINITION = {
   }
 };
 
+// AC1 S3 (docs/AC1_AGENT_INBOXES_PROPOSAL.md §4.2): an active id's inbox also shows deliveries addressed to
+// its aliases (ac1_recipients status='alias', alias_of=<id>). Read time only: no delivery row is rewritten.
+// Switch: AC1_ALIAS_READS = "on" | anything else (off). Aliases never chain (0029 seeds single hops only).
+export function aliasReadsOn(env) {
+  return typeof env?.AC1_ALIAS_READS === "string" && env.AC1_ALIAS_READS.trim().toLowerCase() === "on";
+}
+export async function mailboxIdsFor(env, recipientId) {
+  if (!aliasReadsOn(env)) return [recipientId];
+  try {
+    const res = await env.CAIRNSTONE_DB.prepare(
+      "SELECT a.recipient_id FROM ac1_recipients a JOIN ac1_recipients c ON c.recipient_id = a.alias_of WHERE a.alias_of = ? AND a.status = 'alias' AND c.status = 'active' ORDER BY a.recipient_id LIMIT 25"
+    ).bind(recipientId).all();
+    return [recipientId, ...(res?.results || []).map(r => r.recipient_id).filter(id => id !== recipientId)];
+  } catch {
+    return [recipientId];
+  }
+}
+
 export function createD1CorrespondenceStore(env) {
   if (!env?.CAIRNSTONE_DB) throw new Error("Missing D1 binding CAIRNSTONE_DB");
 
@@ -231,8 +249,9 @@ export function createD1CorrespondenceStore(env) {
       const since = options.since || null;
       const threadId = options.thread_id || null;
       const afterCursor = options.after_cursor || null;
-      const where = ["d.recipient_id = ?"];
-      const binds = [recipientId];
+      const ids = await mailboxIdsFor(env, recipientId);
+      const where = [ids.length === 1 ? "d.recipient_id = ?" : `d.recipient_id IN (${ids.map(() => "?").join(",")})`];
+      const binds = [...ids];
       if (status) { where.push("d.status = ?"); binds.push(status); }
       if (threadId) { where.push("d.thread_id = ?"); binds.push(threadId); }
       if (since) { where.push("d.created_at >= ?"); binds.push(since); }
@@ -252,18 +271,22 @@ export function createD1CorrespondenceStore(env) {
     },
 
     async getDelivery(recipientId, selector) {
+      const ids = await mailboxIdsFor(env, recipientId);
+      const who = ids.length === 1 ? "recipient_id = ?" : `recipient_id IN (${ids.map(() => "?").join(",")})`;
+      // The id's own delivery wins over an alias's copy of the same message.
+      const own = `CASE WHEN recipient_id = ? THEN 0 ELSE 1 END, created_at DESC`;
       if (selector.message_id) {
         return env.CAIRNSTONE_DB.prepare(
           `SELECT * FROM correspondence_deliveries
-           WHERE recipient_id = ? AND message_id = ?
-           ORDER BY created_at DESC LIMIT 1`
-        ).bind(recipientId, selector.message_id).first();
+           WHERE ${who} AND message_id = ?
+           ORDER BY ${own} LIMIT 1`
+        ).bind(...ids, selector.message_id, recipientId).first();
       }
       return env.CAIRNSTONE_DB.prepare(
         `SELECT * FROM correspondence_deliveries
-         WHERE recipient_id = ? AND stone_hash = ?
-         ORDER BY created_at DESC LIMIT 1`
-      ).bind(recipientId, selector.stone_hash).first();
+         WHERE ${who} AND stone_hash = ?
+         ORDER BY ${own} LIMIT 1`
+      ).bind(...ids, selector.stone_hash, recipientId).first();
     },
 
     async markRead(deliveryId, readAt) {
@@ -514,7 +537,7 @@ export function createCorrespondenceService({
         thread_id: threadId,
         after_cursor: afterCursor
       });
-      const cards = rows.map(inboxCard).filter(card => !card.labels.includes(NOTE_LABEL));
+      const cards = rows.map(row => addressedTo(inboxCard(row), recipientId)).filter(card => !card.labels.includes(NOTE_LABEL));
       const filtered = labels.length ? cards.filter(card => labels.every(label => card.labels.includes(label))) : cards;
       const messages = filtered.slice(0, requestedLimit);
       const cursorRow = rows.length ? (afterCursor ? rows[rows.length - 1] : rows[0]) : null;
@@ -569,7 +592,7 @@ export function createCorrespondenceService({
       const recipientId = actorId(body.recipient_id, "recipient_id");
       const threadId = opaqueId(body.thread_id, "thread_id");
       const rows = await store.listInbox(recipientId, { thread_id: threadId, limit: clamp(Number(body.limit || 200), 1, 200) });
-      const messages = rows.map(inboxCard).filter(card => !card.labels.includes(NOTE_LABEL)).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || String(a.delivery_id || "").localeCompare(String(b.delivery_id || "")));
+      const messages = rows.map(row => addressedTo(inboxCard(row), recipientId)).filter(card => !card.labels.includes(NOTE_LABEL)).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || String(a.delivery_id || "").localeCompare(String(b.delivery_id || "")));
       if (!messages.length) return { ok: false, error: "thread_not_found", recipient_id: recipientId, thread_id: threadId };
       return {
         ok: true,
@@ -1272,6 +1295,10 @@ function optionalText(value, name, maxLength) {
 
 function safePathSegment(value) {
   return String(value).replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 160) || "message";
+}
+
+function addressedTo(card, requestedId) {
+  return card.recipient_id && card.recipient_id !== requestedId ? { ...card, addressed_to: card.recipient_id } : card;
 }
 
 function inboxCard(row) {

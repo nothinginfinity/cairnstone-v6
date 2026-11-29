@@ -16,6 +16,10 @@ MCP_AUTH_MODE = "observe"
 AC1_REGISTRY_MODE = "observe"
 # P2-props: service-binding callers whose ctx.props.caller is trusted (comma-separated). Observe only.
 MCP_TRUSTED_BINDINGS = "slop-talk:board"
+# AC1 S2: read-protected AC1 ids (slop-agent:*) may only be read or acted as by their owner. "off" rolls it back.
+AC1_OWNERSHIP_MODE = "enforce"
+# AC1 S3: an inbox also shows mail addressed to its aliases (read time only; no rows rewritten). "off" rolls it back.
+AC1_ALIAS_READS = "on"
 
 [observability]
 enabled = true
