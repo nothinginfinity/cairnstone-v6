@@ -4,6 +4,7 @@ name: CairnStone AC1 S2+S3 release (slop-agent ownership, alias reads)
 # props in MCP_TRUSTED_BINDINGS); legacy ids stay open until S4. Board-only registry tools (not advertised).
 # AC1_ALIAS_READS=on: an inbox also shows mail addressed to its aliases (read time only). No migration.
 # GO: the user in session ("Proceed with S2 to S6 and the rest of P2").
+# Live release confirmed by the user in session ("Proceed with the live release, then Slop Talk S2 and S6").
 # Path: reviewed code only + full tests -> rollback point -> deploy -> smoke with plain (unauthenticated) calls.
 on:
   push:
