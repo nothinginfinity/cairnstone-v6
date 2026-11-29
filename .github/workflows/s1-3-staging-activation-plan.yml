@@ -47,7 +47,7 @@ jobs:
           node-version: '22'
       - name: Pin surface guard (git only, no credentials)
         shell: bash
-        run: node scripts/staging/s1-3-pin-surface.mjs --base 4bc19c98bcc0a85d3ef55a15863671fbdf0e69ac --head "$GITHUB_SHA"
+        run: node scripts/staging/s1-3-pin-surface.mjs --base 091db50fef43df1da802754832483fa4196c7388 --head "$GITHUB_SHA"
       - name: Read-only activation plan from live Cloudflare state
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

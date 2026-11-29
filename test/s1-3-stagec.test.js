@@ -10,7 +10,7 @@ import {
   assertReadOnlySql, assertAbortProbeSql, ALL_PROBES, connectionIdOf, inboxIdOf
 } from "../scripts/staging/s1-3-stagec-lib.mjs";
 
-const SHA = "4bc19c98bcc0a85d3ef55a15863671fbdf0e69ac";
+const SHA = "091db50fef43df1da802754832483fa4196c7388";
 const sourceDir = process.env.S1_3_SOURCE_DIR ? resolve(process.env.S1_3_SOURCE_DIR) : null;
 const haveSource = sourceDir && existsSync(resolve(sourceDir, "migrations/private-staging/0002_parity_role_and_authz_triggers.sql"));
 // The dedicated gates set S1_3_REQUIRE_SOURCE=1 so a missing checkout can never turn into a silent skip there.
