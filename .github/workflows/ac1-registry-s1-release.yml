@@ -1,0 +1,267 @@
+name: CairnStone AC1 registry S1 release (observe only)
+# One-purpose release: docs/AC1_AGENT_INBOXES_PROPOSAL.md (b15e7a3) step S1. Adds migration 0029 (ac1_recipients,
+# seeded; ac1_unregistered_seen rollup; additive) and AC1_REGISTRY_MODE=observe: AC1 calls that touch unregistered
+# ids are counted per id per day; nothing is refused or blocked; no message content is stored. Invalid-id hint.
+# GO: Jared in his main chat 2026-11-28 (AC1 msg:agent-ac1-inboxes-s1-go-20261129-01); release confirmed by the
+# user in session ("Jared approved, proceed with S1 and the live release"). Backup + restore drill run inside this workflow.
+# Path: reviewed code only + full tests -> Time Travel bookmark + export -> restore drill into a throwaway D1 (exact
+# per-table parity, drill deleted) -> 0029 must be the ONLY pending migration -> apply -> nothing shrunk, seed exact ->
+# rollback point -> deploy -> smoke (unregistered read counted, registered not, hint present, no content) -> report.
+on:
+  push:
+    branches: [claude/stones-plan-review-plos9r]
+    paths: ['.github/workflows/ac1-registry-s1-release.yml']
+permissions:
+  contents: read
+concurrency:
+  group: cairnstone-release
+  cancel-in-progress: false
+env:
+  REVIEWED_SHA: '6ec218f'
+  MAIN_BASE_SHA: '6354e8f'
+  DB_NAME: cairnstone-v6
+  DB_ID: 7c4ae99e-4ab0-44c3-afa3-3f1a2d64d319
+  BASE: https://cairnstone-v6.jaredtechfit.workers.dev
+  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+  CLOUDFLARE_ACCOUNT_ID: 280908cb4e54b81745740accf5f0500f
+  WRANGLER_SEND_METRICS: 'false'
+jobs:
+  release:
+    if: contains(github.event.head_commit.message, 'RELEASE-AC1-REGISTRY-S1')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - name: Reviewed code only; exact change set; full checks and tests
+        run: |
+          set -euo pipefail
+          # Fetch only the main base and reviewed commits (depth 1), as in the P1 release (run 46190089710).
+          git cat-file -e "$MAIN_BASE_SHA^{commit}" 2>/dev/null || git fetch -q --depth=1 origin 6354e8fcb40a80cae96fb43be959f0347b150fe9
+          git cat-file -e "$REVIEWED_SHA^{commit}" 2>/dev/null || git fetch -q --depth=1 origin 6ec218fa18140d5f9889497273ca1a05108b38c0
+          git diff --quiet "$REVIEWED_SHA" HEAD -- src migrations wrangler.toml package.json \
+            || { echo "::error::code differs from reviewed commit $REVIEWED_SHA"; exit 1; }
+          changed="$(git diff --name-only "$MAIN_BASE_SHA" HEAD -- src migrations wrangler.toml package.json | sort | tr '\n' ' ')"
+          test "$changed" = "migrations/0029_ac1_recipients.sql src/ac1-registry.js src/correspondence.js src/index.js wrangler.toml " \
+            || { echo "::error::unexpected files changed: $changed"; exit 1; }
+          grep -q '^AC1_REGISTRY_MODE = "observe"$' wrangler.toml && grep -q '^MCP_AUTH_MODE = "observe"$' wrangler.toml
+          if sed 's/--.*//' migrations/0029_ac1_recipients.sql | sed 's/INSERT OR IGNORE INTO//g' | grep -Eiq '\b(DROP|DELETE|UPDATE|INSERT|ALTER|REPLACE)\b'; then echo "::error::0029 must be CREATE ... IF NOT EXISTS and INSERT OR IGNORE only"; exit 1; fi
+          npm run check
+          node --test test/ac1-registry.test.js test/mcp-auth-observe.test.js test/grant-ownership.test.js
+      - name: Live identity and rollback point (current production version)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rel"
+          curl -fsS "$BASE/mcp" | python3 -c "import json,sys;d=json.load(sys.stdin);print('live',d.get('name'),d.get('version'))"
+          npx wrangler deployments list --name cairnstone-v6 > "$RUNNER_TEMP/rel/deployments-before.txt" 2>&1 || true
+          { echo "### Rollback point (before S1)"; echo "```"; head -30 "$RUNNER_TEMP/rel/deployments-before.txt"; echo "```"; } | tee -a "$GITHUB_STEP_SUMMARY"
+          npx wrangler d1 list --json > "$RUNNER_TEMP/rel/dbs.json"
+          python3 - "$RUNNER_TEMP/rel/dbs.json" <<'PY'
+          import json,os,sys
+          m=[d for d in json.load(open(sys.argv[1])) if d.get('name')==os.environ['DB_NAME']]
+          assert len(m)==1 and m[0].get('uuid')==os.environ['DB_ID'], 'live DB identity mismatch'
+          print('live DB name and id verified')
+          PY
+      - name: Backup - Time Travel bookmark and full export
+        run: |
+          set -euo pipefail
+          umask 077
+          npx wrangler d1 time-travel info "$DB_NAME" --json > "$RUNNER_TEMP/rel/bookmark.json"
+          python3 -c "import json;d=json.load(open('$RUNNER_TEMP/rel/bookmark.json'));print('bookmark',d.get('bookmark'))" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Whole-DB export is refused (FTS5 virtual tables; run 46187145084). Option 1 (Jared, build session
+          # 2026-11-28): export every regular table on its own; skip FTS5 virtual tables and their shadow tables
+          # (a derived search index, rebuildable from stones/refs). Any table export failure stops the release here.
+          npx wrangler d1 execute "$DB_NAME" --remote --json --command "SELECT name, type, sql FROM sqlite_master WHERE type='table'" > "$RUNNER_TEMP/rel/schema.json"
+          python3 - "$RUNNER_TEMP/rel/schema.json" "$RUNNER_TEMP/rel/tables.txt" <<'PY'
+          import json,sys
+          rows=json.load(open(sys.argv[1]))[0]['results']
+          virt=[r['name'] for r in rows if (r.get('sql') or '').upper().startswith('CREATE VIRTUAL TABLE')]
+          shadow=lambda n: any(n.startswith(v+'_') for v in virt)
+          keep=sorted(r['name'] for r in rows if r['name'] not in virt and not shadow(r['name']) and not r['name'].startswith(('sqlite_','_cf_')))
+          open(sys.argv[2],'w').write('\n'.join(keep)+'\n')
+          print(f"{len(keep)} regular tables to back up; skipped virtual {sorted(virt)} and {sum(1 for r in rows if shadow(r['name']))} shadow tables")
+          PY
+          tail -n +1 "$RUNNER_TEMP/rel/tables.txt" | wc -l | sed 's/^/tables backed up: /' >> "$GITHUB_STEP_SUMMARY"
+          echo "PRAGMA defer_foreign_keys = on;" > "$RUNNER_TEMP/rel/pre.sql"
+          while read -r t; do
+            [ -n "$t" ] || continue
+            npx wrangler d1 export "$DB_NAME" --remote --table "$t" --output "$RUNNER_TEMP/rel/t.sql" > "$RUNNER_TEMP/rel/export.log" 2>&1 \
+              || { echo "::error::export of table $t failed"; tail -8 "$RUNNER_TEMP/rel/export.log"; exit 1; }
+            cat "$RUNNER_TEMP/rel/t.sql" >> "$RUNNER_TEMP/rel/pre.sql"; echo >> "$RUNNER_TEMP/rel/pre.sql"
+          done < "$RUNNER_TEMP/rel/tables.txt"
+          # Per-table exports carry each table's indexes/triggers; triggers (e.g. the 0026 event-journal write hooks)
+          # can name tables exported later and would fire during the load (run 46187919135: no such table:
+          # main.workspaces). Re-order into phases: all CREATE TABLE, then all rows, then indexes/views/triggers.
+          python3 - "$RUNNER_TEMP/rel/pre.sql" "$RUNNER_TEMP/rel/ordered.sql" <<'PY'
+          import re,sqlite3,sys
+          stmts,buf=[],""
+          for line in open(sys.argv[1],encoding="utf-8"):
+              buf+=line
+              if sqlite3.complete_statement(buf):
+                  s=buf.strip()
+                  if s: stmts.append(s)
+                  buf=""
+          assert not buf.strip(),"trailing incomplete statement in export"
+          kind=lambda s: (re.match(r"\s*(\w+)(?:\s+(?:UNIQUE\s+)?(\w+))?",s,re.I).group(0) or "").upper()
+          phase={"tables":[],"rows":[],"post":[],"pragma":[]}
+          for s in stmts:
+              k=kind(s)
+              if k.startswith("PRAGMA"): phase["pragma"].append(s)
+              elif k.startswith("CREATE TABLE"): phase["tables"].append(s)
+              elif k.startswith(("INSERT","REPLACE")): phase["rows"].append(s)
+              elif k.startswith(("CREATE INDEX","CREATE UNIQUE","CREATE TRIGGER","CREATE VIEW")): phase["post"].append(s)
+              else: raise SystemExit("unexpected statement in export: "+s[:80])
+          # D1 applies defer_foreign_keys per batch, so rows must load parents first (run 46188392533:
+          # FOREIGN KEY constraint failed). Order tables by their REFERENCES (topological; cycles keep file order).
+          tname=lambda s: re.match(r'\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`\[]?([^"`\]\s(]+)',s,re.I).group(1)
+          deps={tname(s):{d for d in re.findall(r'REFERENCES\s+["`\[]?([^"`\]\s(]+)',s,re.I)} for s in phase["tables"]}
+          order,seen,stack=[],set(),set()
+          def visit(t):
+              if t in seen or t in stack or t not in deps: return
+              stack.add(t)
+              for d in sorted(deps[t]-{t}): visit(d)
+              stack.discard(t);seen.add(t);order.append(t)
+          for t in deps: visit(t)
+          rank={t:i for i,t in enumerate(order)}
+          rowtable=lambda s: re.match(r'\s*(?:INSERT|REPLACE)\s+(?:OR\s+\w+\s+)?INTO\s+["`\[]?([^"`\]\s(]+)',s,re.I).group(1)
+          phase["rows"].sort(key=lambda s: rank.get(rowtable(s),len(rank)))
+          with open(sys.argv[2],"w",encoding="utf-8") as f:
+              for p in ("pragma","tables","rows","post"):
+                  for s in phase[p]: f.write(s+"\n")
+          print({p:len(v) for p,v in phase.items()},"table order by FK:",order[:12],"...")
+          PY
+          # Real orphan rows in live would also fail the drill: find them locally first and name the tables.
+          python3 - "$RUNNER_TEMP/rel/ordered.sql" <<'PY'
+          import sqlite3,sys
+          c=sqlite3.connect(":memory:");c.executescript(open(sys.argv[1],encoding="utf-8").read())
+          bad=c.execute("PRAGMA foreign_key_check").fetchall()
+          if bad:
+              from collections import Counter
+              raise SystemExit("live data has FK orphans (not a backup bug): "+str(Counter((r[0],r[2]) for r in bad).most_common(10)))
+          print("no foreign-key orphans in the backup")
+          PY
+          mv "$RUNNER_TEMP/rel/ordered.sql" "$RUNNER_TEMP/rel/pre.sql"
+          sha256sum "$RUNNER_TEMP/rel/pre.sql" | cut -c1-64 | sed 's/^/export sha256 /' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 - "$RUNNER_TEMP/rel/pre.sql" "$RUNNER_TEMP/rel/pre-counts.json" <<'PY'
+          import json,sqlite3,sys
+          c=sqlite3.connect(":memory:");c.executescript(open(sys.argv[1]).read())
+          assert c.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+          t=[r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND sql NOT LIKE '%VIRTUAL%' ORDER BY name")]
+          counts={x:c.execute(f'SELECT COUNT(*) FROM "{x}"').fetchone()[0] for x in t}
+          json.dump(counts,open(sys.argv[2],"w"));print(len(counts),"tables,",sum(counts.values()),"rows in export")
+          PY
+      - name: Restore drill into a new throwaway D1 (exact per-table parity)
+        run: |
+          set -euo pipefail
+          drill="cairnstone-drill-p1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          case "$drill" in cairnstone-drill-p1-[0-9]*-[0-9]*) ;; *) exit 1;; esac
+          npx wrangler d1 create "$drill" > "$RUNNER_TEMP/rel/drill.log" 2>&1
+          npx wrangler d1 execute "$drill" --remote --yes --file "$RUNNER_TEMP/rel/pre.sql" >> "$RUNNER_TEMP/rel/drill.log" 2>&1 || { tail -20 "$RUNNER_TEMP/rel/drill.log"; exit 1; }
+          python3 - "$RUNNER_TEMP/rel/pre-counts.json" > "$RUNNER_TEMP/rel/count.sql" <<'PY'
+          import json,sys
+          c=json.load(open(sys.argv[1]))
+          # One row of scalar subqueries: D1 rejects a 38-way UNION ("too many terms in compound SELECT", run 46189232944).
+          print("SELECT "+", ".join(f'(SELECT COUNT(*) FROM "{t}") AS "{t}"' for t in c)+";")
+          PY
+          echo "drill load ok"; grep -iE "rows (read|written)|executed|queries" "$RUNNER_TEMP/rel/drill.log" | tail -3 || true
+          npx wrangler d1 execute "$drill" --remote --json --command "$(cat "$RUNNER_TEMP/rel/count.sql")" > "$RUNNER_TEMP/rel/drill-counts.json" 2> "$RUNNER_TEMP/rel/count.err" || { echo "count query failed:"; head -c 3000 "$RUNNER_TEMP/rel/drill-counts.json"; tail -20 "$RUNNER_TEMP/rel/count.err"; exit 1; }
+          python3 - "$RUNNER_TEMP/rel/pre-counts.json" "$RUNNER_TEMP/rel/drill-counts.json" <<'PY'
+          import json,sys
+          want=json.load(open(sys.argv[1]));got=json.load(open(sys.argv[2]))[0]['results'][0]
+          bad={t:(want[t],got.get(t)) for t in want if got.get(t)!=want[t]}
+          assert not bad,'restore drill parity failed (want, got): '+str(bad)
+          print('restore drill parity ok:',len(want),'tables')
+          PY
+          echo "restore drill $drill: parity ok" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Delete this run's drill DB (always; exact name, never the live DB)
+        if: always()
+        run: |
+          set -euo pipefail
+          drill="cairnstone-drill-p1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          case "$drill" in cairnstone-drill-p1-[0-9]*-[0-9]*) ;; *) exit 1;; esac
+          npx wrangler d1 list --json > "$RUNNER_TEMP/dbs-cleanup.json"
+          id="$(python3 - "$RUNNER_TEMP/dbs-cleanup.json" "$drill" <<'PY'
+          import json,os,sys
+          dbs=json.load(open(sys.argv[1]));m=[d for d in dbs if d.get('name')==sys.argv[2]]
+          assert sys.argv[2]!=os.environ['DB_NAME'] and all(d.get('uuid')!=os.environ['DB_ID'] for d in m),'refusing: drill matches live'
+          print(m[0]['uuid'] if m else '')
+          PY
+          )"
+          if [ -z "$id" ]; then echo "no drill DB to delete"; exit 0; fi
+          npx wrangler d1 delete "$drill" --skip-confirmation
+          echo "drill $drill deleted" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Only 0029 may be pending; apply it; nothing shrunk; seed exact
+        run: |
+          set -euo pipefail
+          npx wrangler d1 migrations list "$DB_NAME" --remote --config wrangler.toml > "$RUNNER_TEMP/rel/pending.txt" 2>&1 || true
+          cat "$RUNNER_TEMP/rel/pending.txt"
+          pending="$(grep -oE '[0-9]{4}_[A-Za-z0-9_]+\.sql' "$RUNNER_TEMP/rel/pending.txt" | sort -u | tr '\n' ' ')"
+          test "$pending" = "0029_ac1_recipients.sql " || { echo "::error::expected exactly 0029 pending, got: $pending"; exit 1; }
+          npx wrangler d1 migrations apply "$DB_NAME" --remote --config wrangler.toml
+          npx wrangler d1 execute "$DB_NAME" --remote --json --command "$(cat "$RUNNER_TEMP/rel/count.sql")" > "$RUNNER_TEMP/rel/post-counts.json"
+          python3 - "$RUNNER_TEMP/rel/pre-counts.json" "$RUNNER_TEMP/rel/post-counts.json" <<'PY'
+          import json,sys
+          want=json.load(open(sys.argv[1]));got=json.load(open(sys.argv[2]))[0]['results'][0]
+          shrunk={t:(want[t],got.get(t)) for t in want if got.get(t) is None or got[t]<want[t]}
+          assert not shrunk,'tables missing or shrunk: '+str(shrunk)
+          print('nothing missing or shrunk:',len(want),'tables')
+          PY
+          npx wrangler d1 execute "$DB_NAME" --remote --json --command "SELECT status, COUNT(*) AS n FROM ac1_recipients GROUP BY status ORDER BY status" > "$RUNNER_TEMP/rel/seed.json"
+          python3 - "$RUNNER_TEMP/rel/seed.json" <<'PY'
+          import json,sys
+          got={r['status']:r['n'] for r in json.load(open(sys.argv[1]))[0]['results']}
+          assert got=={'active':26,'alias':4,'retired':14},'seed counts: '+str(got)
+          print('seed exact:',got)
+          PY
+          npx wrangler d1 execute "$DB_NAME" --remote --json --command "SELECT COUNT(*) AS n FROM ac1_unregistered_seen" | grep -q '"n": 0'
+          echo "0029 applied; nothing missing or shrunk; seed 26 active / 4 alias / 14 retired; rollup empty" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Deploy (AC1_REGISTRY_MODE=observe from wrangler.toml; bindings and secrets unchanged)
+        run: |
+          set -euo pipefail
+          npx wrangler deploy --config wrangler.toml 2>&1 | tee "$RUNNER_TEMP/rel/deploy.log" | grep -E "Uploaded|Deployed|Current Version ID|AC1_REGISTRY_MODE|MCP_AUTH_MODE" || true
+          grep -E "Current Version ID" "$RUNNER_TEMP/rel/deploy.log" | sed 's/^/new /' >> "$GITHUB_STEP_SUMMARY"
+      - name: Smoke - unregistered read counted, registered read not, hint present, no content stored
+        run: |
+          set -euo pipefail
+          UA="cairnstone-s1-smoke/${GITHUB_RUN_ID}"
+          SMOKE_ID="ac1-s1-smoke:run-${GITHUB_RUN_ID}"
+          sleep 8
+          rpc() { curl -fsS -X POST "$BASE/mcp" -H 'content-type: application/json' -H 'accept: application/json' -H "user-agent: $UA" --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cairnstone_get_inbox\",\"arguments\":{\"recipient_id\":\"$1\",\"limit\":1}}}"; }
+          rpc "$SMOKE_ID" > "$RUNNER_TEMP/rel/r1.json"
+          rpc "slop-agent:grok_mobile_agent" > "$RUNNER_TEMP/rel/r2.json"
+          rpc "ac1s1smoke${GITHUB_RUN_ID}" > "$RUNNER_TEMP/rel/r3.json"
+          grep -q 'Invalid actor id: recipient_id. AC1 ids look like' "$RUNNER_TEMP/rel/r3.json" || { echo "::error::invalid-id hint missing"; exit 1; }
+          python3 -c "import json,sys;r=json.load(open(sys.argv[1]));assert 'error' not in r,'registered read failed'" "$RUNNER_TEMP/rel/r2.json"
+          curl -fsS "$BASE/mcp" | python3 -c "import json,sys;d=json.load(sys.stdin);print('live after',d.get('name'),d.get('version'))"
+          sleep 6
+          npx wrangler d1 execute "$DB_NAME" --remote --json --command "SELECT * FROM ac1_unregistered_seen WHERE last_client = '$UA' ORDER BY recipient_id" > "$RUNNER_TEMP/rel/smoke.json"
+          python3 - "$RUNNER_TEMP/rel/smoke.json" "$SMOKE_ID" "ac1s1smoke${GITHUB_RUN_ID}" <<'PY'
+          import json,sys
+          rows=json.load(open(sys.argv[1]))[0]['results'];ids=sorted(r['recipient_id'] for r in rows)
+          assert ids==sorted([sys.argv[2],sys.argv[3]]),'counted ids: '+str(ids)
+          assert all(r['reads']==1 and r['sends_to']==0 and r['sends_as']==0 and r['last_route']=='/mcp' for r in rows),rows
+          assert set(rows[0])=={'recipient_id','day','sends_to','sends_as','reads','last_route','last_client'},'unexpected columns'
+          print('PASS: unregistered and invalid ids counted once each; registered slop-agent:grok_mobile_agent not counted; hint present')
+          PY
+          # The two smoke rows are this run's own test data: remove exactly them.
+          npx wrangler d1 execute "$DB_NAME" --remote --command "DELETE FROM ac1_unregistered_seen WHERE last_client = '$UA' AND recipient_id IN ('$SMOKE_ID','ac1s1smoke${GITHUB_RUN_ID}')" > /dev/null
+          echo "smoke PASS (smoke rows removed)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: First registry report (ids and counts only)
+        run: |
+          set -euo pipefail
+          npx wrangler d1 execute "$DB_NAME" --remote --json --command "SELECT owner_principal, status, COUNT(*) AS n FROM ac1_recipients GROUP BY 1,2 ORDER BY 1,2" > "$RUNNER_TEMP/rel/report.json"
+          python3 - "$RUNNER_TEMP/rel/report.json" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json,sys
+          rows=json.load(open(sys.argv[1]))[0]['results']
+          print("### Registry by owner\n\n| owner | status | ids |\n|---|---|---|")
+          for r in rows: print(f"| {r['owner_principal']} | {r['status']} | {r['n']} |")
+          PY
+      - name: Remove exports from the runner
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/rel"
