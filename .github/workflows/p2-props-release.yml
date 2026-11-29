@@ -1,0 +1,112 @@
+name: CairnStone P2-props release (service-binding identity, observe only)
+# One-purpose release: docs/AC1_AGENT_INBOXES_PROPOSAL.md §4.1 / docs/MCP_AUTH_PROPOSAL.md §3.2 "P2-props".
+# MCP_TRUSTED_BINDINGS = "slop-talk:board": a service-binding caller's ctx.props.caller is recorded as
+# service_binding_props + would_pass when listed, would_fail otherwise. Nothing is granted or refused;
+# MCP_AUTH_MODE and AC1_REGISTRY_MODE stay observe. No migration (credential_result already allows would_pass).
+# GO: Jared (AC1 msg:agent-ac1-inboxes-p2props-repin-go-20261129-01); live release confirmed by the user in session.
+# Path: reviewed code only + full tests -> rollback point -> deploy -> probe smoke: a throwaway Worker bound to
+# cairnstone-v6 with props.caller = p2props-probe:<run> (NOT trusted) proves ctx.props reaches the default export
+# and is classified would_fail; the probe is always deleted. The real slop-talk:board check follows the Slop Talk deploy.
+on:
+  push:
+    branches: [claude/stones-plan-review-plos9r]
+    paths: ['.github/workflows/p2-props-release.yml']
+permissions:
+  contents: read
+concurrency:
+  group: cairnstone-release
+  cancel-in-progress: false
+env:
+  REVIEWED_SHA: '4bc19c9'
+  BASE_SHA: '6ec218f'
+  DB_NAME: cairnstone-v6
+  DB_ID: 7c4ae99e-4ab0-44c3-afa3-3f1a2d64d319
+  BASE: https://cairnstone-v6.jaredtechfit.workers.dev
+  PROBE: cairnstone-p2props-probe
+  PROBE_URL: https://cairnstone-p2props-probe.jaredtechfit.workers.dev
+  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+  CLOUDFLARE_ACCOUNT_ID: 280908cb4e54b81745740accf5f0500f
+  WRANGLER_SEND_METRICS: 'false'
+jobs:
+  release:
+    if: contains(github.event.head_commit.message, 'RELEASE-P2-PROPS')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - name: Reviewed code only; exact change set; checks and tests
+        run: |
+          set -euo pipefail
+          git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch -q --depth=1 origin 6ec218fa18140d5f9889497273ca1a05108b38c0
+          git cat-file -e "$REVIEWED_SHA^{commit}" 2>/dev/null || git fetch -q --depth=1 origin 4bc19c98bcc0a85d3ef55a15863671fbdf0e69ac
+          git diff --quiet "$REVIEWED_SHA" HEAD -- src migrations wrangler.toml package.json \
+            || { echo "::error::code differs from reviewed commit $REVIEWED_SHA"; exit 1; }
+          changed="$(git diff --name-only "$BASE_SHA" HEAD -- src migrations wrangler.toml package.json | sort | tr '\n' ' ')"
+          test "$changed" = "src/mcp-auth-observe.js wrangler.toml " || { echo "::error::unexpected files changed: $changed"; exit 1; }
+          grep -q '^MCP_TRUSTED_BINDINGS = "slop-talk:board"$' wrangler.toml
+          grep -q '^MCP_AUTH_MODE = "observe"$' wrangler.toml && grep -q '^AC1_REGISTRY_MODE = "observe"$' wrangler.toml
+          npm run check
+          node --test test/p2-props.test.js test/ac1-registry.test.js test/mcp-auth-observe.test.js test/grant-ownership.test.js
+      - name: Live identity and rollback point (current production version)
+        run: |
+          set -euo pipefail
+          curl -fsS "$BASE/mcp" | python3 -c "import json,sys;d=json.load(sys.stdin);print('live',d.get('name'),d.get('version'))"
+          npx wrangler deployments list --name cairnstone-v6 2>&1 | head -30 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Deploy (MCP_TRUSTED_BINDINGS from wrangler.toml; bindings and secrets unchanged)
+        run: |
+          set -euo pipefail
+          npx wrangler deploy --config wrangler.toml 2>&1 | tee "$RUNNER_TEMP/deploy.log" | grep -E "Uploaded|Deployed|Current Version ID|MCP_TRUSTED_BINDINGS|MCP_AUTH_MODE|AC1_REGISTRY_MODE" || true
+          grep -E "Current Version ID" "$RUNNER_TEMP/deploy.log" | sed 's/^/new /' | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Probe smoke - ctx.props reaches the default export; an untrusted caller is would_fail
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/probe"
+          CALLER="p2props-probe:run-${GITHUB_RUN_ID}"
+          UA="p2props-probe/${GITHUB_RUN_ID}"
+          cat > "$RUNNER_TEMP/probe/probe.js" <<'JS'
+          export default { async fetch(request, env) {
+            const ua = new URL(request.url).searchParams.get("ua") || "p2props-probe";
+            const r = await env.CAIRNSTONE.fetch("https://cairnstone/mcp", { method: "POST",
+              headers: { "content-type": "application/json", accept: "application/json", "user-agent": ua },
+              body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+            return new Response(String(r.status));
+          } };
+          JS
+          cat > "$RUNNER_TEMP/probe/wrangler.toml" <<TOML
+          name = "$PROBE"
+          main = "probe.js"
+          compatibility_date = "2026-10-01"
+          workers_dev = true
+          [[services]]
+          binding = "CAIRNSTONE"
+          service = "cairnstone-v6"
+          [services.props]
+          caller = "$CALLER"
+          TOML
+          "$GITHUB_WORKSPACE/node_modules/.bin/wrangler" deploy --config "$RUNNER_TEMP/probe/wrangler.toml" 2>&1 | grep -E "Uploaded|Deployed|workers.dev|CAIRNSTONE" || true
+          ok=""
+          for i in $(seq 1 30); do s="$(curl -s "$PROBE_URL/?ua=$UA" || true)"; [ "$s" = "200" ] && { ok=1; break; }; sleep 4; done
+          test -n "$ok" || { echo "::error::probe did not answer 200 via the binding"; exit 1; }
+          sleep 6
+          npx wrangler d1 execute "$DB_NAME" --remote --json --command "SELECT route, rpc_method, credential_kind, credential_result, props_caller, user_agent FROM mcp_auth_observations WHERE user_agent = '$UA'" > "$RUNNER_TEMP/probe/obs.json"
+          python3 - "$RUNNER_TEMP/probe/obs.json" "$CALLER" <<'PY'
+          import json,sys
+          rows=json.load(open(sys.argv[1]))[0]['results']
+          assert rows,'no observation from the probe (ctx.props not delivered?)'
+          assert all(r['credential_kind']=='service_binding_props' and r['props_caller']==sys.argv[2] and r['credential_result']=='would_fail' and r['route']=='/mcp' for r in rows),rows
+          print('PASS: probe observed as service_binding_props, props_caller',sys.argv[2],'-> would_fail (not in MCP_TRUSTED_BINDINGS);',len(rows),'row(s)')
+          PY
+          echo "probe smoke PASS" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Delete the probe Worker (always; exact name only)
+        if: always()
+        run: |
+          test "$PROBE" = "cairnstone-p2props-probe" || exit 1
+          npx wrangler delete "$PROBE" --force 2>&1 | tail -2 || true
+          echo "probe $PROBE deleted" | tee -a "$GITHUB_STEP_SUMMARY"
